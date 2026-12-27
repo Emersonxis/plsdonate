@@ -16,7 +16,7 @@ local ReplicatedStorage = game:GetService("ReplicatedStorage")
 local Players = game:GetService("Players")
 local RunService = game:GetService("RunService")
 local HttpService = game:GetService("HttpService")
-HUB_VERSION = "FrancesS v2.3"
+HUB_VERSION = "FrancesS v2.4"
 
 -- O Auto Hatch nativo do Framework emite um warn por compra. Filtra apenas
 -- essa mensagem conhecida; os demais avisos do jogo continuam normais.
@@ -149,9 +149,9 @@ function resolveLibrary()
 end
 
 local Library, LibraryPath, LibraryScore = resolveLibrary()
-if LibraryPath ~= "ReplicatedStorage.Framework.Library" then
-    error("[FrancesSD New] Framework.Library nao encontrada. Execute esta Hub somente no novo mod.")
-end
+-- Framework.Library pode ser apenas um alias que retorna ReplicatedStorage.Library.
+-- Nao rejeitar a Library funcional so porque o alias escolhido foi o caminho Old.
+-- A validacao real ja foi feita por libraryScore() e pelos contratos abaixo.
 -- Variantes oficiais podem carregar a tabela depois do require.
 pcall(function()
     local t0 = os.clock()
@@ -1416,6 +1416,7 @@ Hatching_Tab = window:CreateTab({ name = "Hatch", icon = "egg" })
 Pet_Tab = window:CreateTab({ name = "Pets", icon = "cat" })
 Enchant_Tab = window:CreateTab({ name = "Enchant", icon = "sparkles" })
 Daycare_Tab = window:CreateTab({ name = "Daycare", icon = "clock-3" })
+Natal_Tab = window:CreateTab({ name = "Natal", icon = "snowflake" })
 WorldHop_Tab = window:CreateTab({ name = "World Hop", icon = "map" })
 AutoDelete_Tab = window:CreateTab({ name = "Auto Delete", icon = "trash-2" })
 Col_Tab = window:CreateTab({ name = "Collection", icon = "book-open" })
@@ -3413,6 +3414,327 @@ WorldHop_Tab:CreateToggle({
         if Value then
             ensureNetworkBypass()
             WorldHopOld.Run()
+        end
+    end,
+})
+
+-- ====================== TAB: NATAL ======================
+-- O update expõe os sistemas natalinos pela mesma Library. Os breakables e
+-- ovos sao descobertos dinamicamente; nenhum ID fixo do dump e utilizado.
+NatalState = {
+    FarmEnabled = false,
+    WorldHop = false,
+    EggEnabled = false,
+    Targets = { "Candy Canes", "Gingerbread Chest", "Golden Gingerbread Chest" },
+    Worlds = { "Christmas World" },
+    Egg = nil,
+    FarmDelay = 0.20,
+    SpawnDelay = 3,
+    WorldDelay = 5,
+    Running = false,
+    EggRunning = false,
+}
+
+function natalNameMatches(name, wanted)
+    local n = tostring(name or ""):lower()
+    local w = tostring(wanted or ""):lower()
+    return n == w or n:find(w, 1, true) ~= nil
+end
+
+function natalBuildBreakableOptions()
+    local result, seen = {}, {}
+    local function add(value)
+        if not value then return end
+        value = tostring(value)
+        local low = value:lower()
+        if (low:find("candy", 1, true) and low:find("cane", 1, true))
+            or (low:find("gingerbread", 1, true) and low:find("chest", 1, true)) then
+            if not seen[value] then
+                seen[value] = true
+                table.insert(result, value)
+            end
+        end
+    end
+    for _, value in ipairs({ "Candy Canes", "Candy Cane", "Gingerbread Chest", "Golden Gingerbread Chest" }) do
+        add(value)
+    end
+    for _, value in ipairs(DynamicBreakables or {}) do add(value) end
+    for name, info in pairs((Library.Directory and Library.Directory.Coins) or {}) do
+        add(name)
+        if type(info) == "table" then
+            add(info.name or info.Name or info.displayName or info.n)
+        end
+    end
+    return sortByWorld(result)
+end
+
+function natalBuildEggOptions()
+    local result, seen = {}, {}
+    local function add(value)
+        if not value then return end
+        value = tostring(value)
+        local low = value:lower()
+        if low:find("christmas", 1, true) or low:find("snowman", 1, true)
+            or low:find("limited", 1, true) and low:find("egg", 1, true) then
+            if not seen[value] then
+                seen[value] = true
+                table.insert(result, value)
+            end
+        end
+    end
+    for name, info in pairs(Egg_Directory or {}) do
+        add(name)
+        if type(info) == "table" then add(info.name or info.Name or info.displayName) end
+    end
+    table.sort(result, function(a, b) return a:lower() < b:lower() end)
+    return result
+end
+
+function natalCoinMatches(coin)
+    local name = farmCoinName(coin)
+    for _, wanted in ipairs(NatalState.Targets or {}) do
+        if natalNameMatches(name, wanted) then return true end
+    end
+    return false
+end
+
+function natalCollectTargets()
+    local origin = HumanoidRootPart and HumanoidRootPart.Position
+    local targets = {}
+    for id, coin in pairs(ServerCoins or {}) do
+        if coin and coin.p and natalCoinMatches(coin) then
+            table.insert(targets, {
+                id = id,
+                p = coin.p,
+                distance = origin and (coin.p - origin).Magnitude or 0,
+                health = farmCoinHealth(coin),
+            })
+        end
+    end
+    table.sort(targets, function(a, b) return a.distance < b.distance end)
+    while #targets > math.max(1, MAX_BREAKABLES or 1) do table.remove(targets) end
+    return targets
+end
+
+function natalWaitForWorld(worldKey)
+    local started = tick()
+    while NatalState.FarmEnabled and tick() - started < 20 do
+        local loaded, current = false, nil
+        pcall(function()
+            if WorldCmdsOld and WorldCmdsOld.HasLoaded then loaded = WorldCmdsOld.HasLoaded() == true end
+            if WorldCmdsOld and WorldCmdsOld.Get then current = WorldCmdsOld.Get() end
+        end)
+        if loaded and (not worldKey or tostring(current) == tostring(worldKey)) then
+            task.wait(math.max(1, tonumber(NatalState.SpawnDelay) or 3))
+            pcall(LoadAllCoinsInternal)
+            return true
+        end
+        task.wait(0.35)
+    end
+    return false
+end
+
+function natalTravelToWorld(worldName)
+    local worldKey = resolveWorldHopKey(worldName)
+    local ok = false
+    if WorldCmdsOld and type(WorldCmdsOld.Load) == "function" then
+        ok = pcall(function() WorldCmdsOld.Load(worldKey) end)
+    else
+        ok = pcall(function() Network.Fire("Request World", worldKey) end)
+    end
+    return ok, worldKey
+end
+
+function natalFarmRun()
+    if NatalState.Running then return end
+    NatalState.Running = true
+    task.spawn(function()
+        while NatalState.FarmEnabled do
+            if NatalState.WorldHop and #(NatalState.Worlds or {}) > 0 then
+                for _, worldName in ipairs(NatalState.Worlds) do
+                    if not NatalState.FarmEnabled then break end
+                    local travelled, worldKey = natalTravelToWorld(worldName)
+                    if travelled and natalWaitForWorld(worldKey) then
+                        local emptyChecks = 0
+                        while NatalState.FarmEnabled do
+                            pcall(LoadAllCoinsInternal)
+                            local targets = natalCollectTargets()
+                            if #targets == 0 then
+                                emptyChecks = emptyChecks + 1
+                                if emptyChecks >= 3 then break end
+                                task.wait(0.8)
+                            else
+                                emptyChecks = 0
+                                applyFarmAssignments(assignFarmPets(getEquippedPets(), targets), true)
+                                task.wait(math.max(0.05, tonumber(NatalState.FarmDelay) or 0.2))
+                            end
+                        end
+                    end
+                    task.wait(math.max(1, tonumber(NatalState.WorldDelay) or 5))
+                end
+            else
+                pcall(LoadAllCoinsInternal)
+                local targets = natalCollectTargets()
+                if #targets > 0 then
+                    applyFarmAssignments(assignFarmPets(getEquippedPets(), targets), true)
+                end
+                task.wait(math.max(0.05, tonumber(NatalState.FarmDelay) or 0.2))
+            end
+        end
+        NatalState.Running = false
+    end)
+end
+
+function natalQuestStatus()
+    local save = nil
+    pcall(function() save = Library.Save.Get() end)
+    local quest = save and save.ChristmasEventQuest
+    if type(quest) ~= "table" then
+        notify("Natal", "O progresso de ChristmasEventQuest ainda nao foi carregado.", 4)
+        return
+    end
+    local stage = tonumber(quest.Stage or quest.stage or 0) or 0
+    local progress = tonumber(quest.Progress or quest.progress or 0) or 0
+    local quests = Library.Shared and Library.Shared.ChristmasEventQuests
+    local current = type(quests) == "table" and quests[stage]
+    if current then
+        notify("Quest de Natal", string.format("%s\nProgresso: %d/%d", tostring(current.Desc), progress, tonumber(current.Needed) or 0), 6)
+    else
+        notify("Quest de Natal", "Todas as quests capturadas parecem concluídas.", 5)
+    end
+end
+
+function natalEggRun()
+    if NatalState.EggRunning then return end
+    NatalState.EggRunning = true
+    task.spawn(function()
+        while NatalState.EggEnabled do
+            if NatalState.Egg then
+                buyEggExact(NatalState.Egg, HatchAmount)
+            end
+            task.wait(math.max(0.05, tonumber(HatchLoopDelay) or 0.03))
+        end
+        NatalState.EggRunning = false
+    end)
+end
+
+Natal_Tab:CreateSection({ name = "Farm de breakables natalinos" })
+Natal_Tab:CreateDropdown({
+    name = "Alvos de Natal",
+    options = natalBuildBreakableOptions(),
+    value = NatalState.Targets,
+    multiSelect = true,
+    flag = "NatalTargets",
+    callback = function(Options)
+        NatalState.Targets = listDropdown(Options)
+    end,
+})
+Natal_Tab:CreateSlider({
+    name = "Delay do farm Natal",
+    Range = {0.05, 1.00},
+    Increment = 0.05,
+    Suffix = "s",
+    value = 0.20,
+    flag = "NatalFarmDelay",
+    callback = function(Value) NatalState.FarmDelay = tonumber(Value) or 0.2 end,
+})
+Natal_Tab:CreateToggle({
+    name = "Auto Farm Candy Cane / Gingerbread",
+    value = false,
+    flag = "NatalFarm",
+    callback = function(Value)
+        NatalState.FarmEnabled = Value
+        if Value then natalFarmRun() end
+    end,
+})
+Natal_Tab:CreateSection({ name = "World Hop Natal" })
+Natal_Tab:CreateDropdown({
+    name = "Mundos de Natal",
+    options = buildWorldHopOptions(),
+    value = NatalState.Worlds,
+    multiSelect = true,
+    flag = "NatalWorlds",
+    callback = function(Options) NatalState.Worlds = listDropdown(Options) end,
+})
+Natal_Tab:CreateSlider({
+    name = "Espera para spawn natal",
+    Range = {1, 15},
+    Increment = 1,
+    Suffix = "s",
+    value = 3,
+    flag = "NatalSpawnDelay",
+    callback = function(Value) NatalState.SpawnDelay = tonumber(Value) or 3 end,
+})
+Natal_Tab:CreateSlider({
+    name = "Espera entre mundos natalinos",
+    Range = {1, 20},
+    Increment = 1,
+    Suffix = "s",
+    value = 5,
+    flag = "NatalWorldDelay",
+    callback = function(Value) NatalState.WorldDelay = tonumber(Value) or 5 end,
+})
+Natal_Tab:CreateToggle({
+    name = "Alternar mundos automaticamente",
+    value = false,
+    flag = "NatalWorldHop",
+    callback = function(Value) NatalState.WorldHop = Value end,
+})
+Natal_Tab:CreateButton({
+    name = "Ir para o primeiro mundo natal",
+    callback = function()
+        local first = NatalState.Worlds and NatalState.Worlds[1]
+        if first then
+            local ok, key = natalTravelToWorld(first)
+            notify("Natal", ok and ("Carregando " .. tostring(key)) or "Nao foi possivel carregar o mundo.", 4)
+        end
+    end,
+})
+Natal_Tab:CreateSection({ name = "Ovos e progresso" })
+Natal_Tab:CreateDropdown({
+    name = "Ovo natalino",
+    options = natalBuildEggOptions(),
+    multiSelect = false,
+    flag = "NatalEgg",
+    callback = function(Options) NatalState.Egg = pickDropdown(Options) end,
+})
+Natal_Tab:CreateToggle({
+    name = "Auto Hatch ovo natalino",
+    value = false,
+    flag = "NatalEggFarm",
+    callback = function(Value)
+        NatalState.EggEnabled = Value
+        if Value then natalEggRun() end
+    end,
+})
+Natal_Tab:CreateButton({
+    name = "Ver progresso da quest de Natal",
+    callback = natalQuestStatus,
+})
+Natal_Tab:CreateButton({
+    name = "Atualizar listas de Natal",
+    callback = function()
+        refreshDynamicBreakables()
+        notify("Natal", "Listas dinamicas atualizadas. Reabra a aba se um item recem-criado nao aparecer.", 4)
+    end,
+})
+Natal_Tab:CreateSection({ name = "Funcoes experimentais protegidas" })
+Natal_Tab:CreateButton({
+    name = "Tentar resgatar recompensa diaria",
+    callback = function()
+        local ok, result = pcall(function() return Network.Invoke("Claim Reward") end)
+        notify("Natal", ok and (result == false and "Nenhuma recompensa disponivel." or "Tentativa enviada.") or "Contrato nao disponivel nesta variante.", 4)
+    end,
+})
+Natal_Tab:CreateButton({
+    name = "Abrir loja natalina",
+    callback = function()
+        local gui = PlayerGui:FindFirstChild("Exclusive Shop", true) or PlayerGui:FindFirstChild("ExclusiveShop", true)
+        if gui and gui:IsA("GuiObject") then
+            gui.Visible = true
+            notify("Natal", "A interface de loja encontrada foi aberta.", 3)
+        else
+            notify("Natal", "A loja natalina nao esta disponivel no PlayerGui atual.", 4)
         end
     end,
 })
